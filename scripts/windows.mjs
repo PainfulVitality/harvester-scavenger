@@ -16,6 +16,13 @@ const template = name => `modules/${ID}/templates/${name}.hbs`;
 const playerWindows = new Map();
 const configWindows = new Map();
 
+const confirmFreeLoot = () => DialogV2.confirm({
+  window: { title: "Unlock and Free Loot" },
+  content: "<p>Unlock this and allow free loot? Players will be able to loot the contents without rolling.</p>"
+    + "<p>You can require rolls again with the GM button here. Saving changes to this harvest's settings removes that button.</p>",
+  rejectClose: false
+});
+
 const checkLabel = (mode, key) => {
   if (mode === "free") return "Free harvest";
   if (mode === "tool") return toolLabel(key);
@@ -73,6 +80,7 @@ export class HarvestConfig extends BaseWindow {
         if (!def) return report(new Error("The system has no supported currencies for this actor."));
         const list = foundry.utils.getProperty(this.draft, target.dataset.field);
         list.push({ denomination: def.key, quantity: 1, randomQuantity: false });
+        this.markSettingsChanged();
         return this.redraw();
       },
       chooseSection: function (_event, target) {
@@ -84,20 +92,25 @@ export class HarvestConfig extends BaseWindow {
       chooseTab: function (_event, target) { this.tab = target.dataset.tab; return this.redraw(); },
       addTier: function () {
         this.draft.thresholds.push({ above: 19, double: false, items: [], tables: [], currency: [] });
+        this.markSettingsChanged();
         return this.redraw();
       },
       removeTier: function (_event, target) {
         this.draft.thresholds.splice(Number(target.dataset.index), 1);
+        this.markSettingsChanged();
         return this.redraw();
       },
       removeReference: function (_event, target) {
         const { field, index } = target.dataset;
         if (field === "macro") this.draft.macro = null;
         else foundry.utils.getProperty(this.draft, field).splice(Number(index), 1);
+        this.markSettingsChanged();
         return this.redraw();
       },
       save: function () { return this.save(); },
       unlock: function () { return this.manage("unlock"); },
+      unlockFreeLoot: function () { return this.manage("unlockFreeLoot"); },
+      restoreRolls: function () { return this.manage("restoreRolls"); },
       reset: function () { return this.manage("reset"); },
       remove: function () { return this.manage("remove"); }
     }
@@ -122,6 +135,7 @@ export class HarvestConfig extends BaseWindow {
     this.draft.distance ??= null;
     this.progress = state;
     this.harvestEnabled = Boolean(enabled);
+    this.settingsChanged = false;
   }
 
   async _prepareContext() {
@@ -135,6 +149,7 @@ export class HarvestConfig extends BaseWindow {
     if (!this.draft) this.loadDraft(game.user.isGM ? await readHarvest(this.subject)
       : await request("configuration", this.subject));
     const subject = this.subject;
+    if (game.user.isGM && this.scope === "Token") this.progress = (await readHarvest(subject)).state;
     const rules = this.draft;
     const lootMode = Boolean(rules.lootMode);
     this.options.window.title = nodeText(this.labels.title, lootMode);
@@ -165,6 +180,8 @@ export class HarvestConfig extends BaseWindow {
       existing: game.user.isGM && Boolean(getRecipeId(subject)),
       canReset: game.user.isGM && (this.progress.harvests || this.progress.failures),
       canUnlock: game.user.isGM && this.progress.locked,
+      canRestoreRolls: game.user.isGM && this.scope === "Token" && !this.settingsChanged && rules.mode === "free"
+        && Boolean(this.progress.freeLoot) && this.progress.freeLoot.recipe === getRecipeId(subject),
       canEditMacro: game.user.isGM,
       useWorldDistance: rules.distance === null,
       worldDistanceLabel: game.settings.get(ID, "interactionDistance")
@@ -208,6 +225,8 @@ export class HarvestConfig extends BaseWindow {
     root.querySelector("prose-mirror > .toggle")?.setAttribute("aria-label", "Edit description");
     const read = event => {
       const element = event.target;
+      if (element.matches("[data-random-quantity], [data-world-distance], [data-enable-harvest], [data-field], prose-mirror")
+        || element.closest("prose-mirror")) this.markSettingsChanged();
       if (element.hasAttribute("data-random-quantity")) {
         const entry = foundry.utils.getProperty(this.draft, element.dataset.randomQuantity);
         entry.randomQuantity = element.value === "random";
@@ -274,7 +293,17 @@ export class HarvestConfig extends BaseWindow {
 
   captureDescription() {
     const editor = this.element?.querySelector("prose-mirror");
-    if (editor && this.draft) this.draft.description = editor.value;
+    if (editor && this.draft) {
+      if (this.draft.description !== editor.value) this.markSettingsChanged();
+      this.draft.description = editor.value;
+    }
+  }
+
+  markSettingsChanged() {
+    this.settingsChanged = true;
+    for (const button of this.element?.querySelectorAll('[data-action="restoreRolls"], [data-action="restoreHarvestRolls"]') ?? []) {
+      button.closest(".harvest-gm-actions").hidden = true;
+    }
   }
 
   async redraw() {
@@ -296,6 +325,7 @@ export class HarvestConfig extends BaseWindow {
       if (list.some(entry => entry.uuid === uuid)) throw new Error("This document is already in the list.");
       list.push({ uuid, quantity: 1 });
     }
+    this.markSettingsChanged();
     await this.redraw();
   }
 
@@ -337,14 +367,15 @@ export class HarvestConfig extends BaseWindow {
   }
 
   async manage(action) {
-    if (!game.user.isGM || this.saving) return;
+    if (!game.user.isGM || this.saving || this.managing || this.pending) return;
+    if (action === "unlockFreeLoot" && !await confirmFreeLoot()) return;
     const label = nodeText(action === "remove" ? this.labels.remove : "Reset Harvest", this.draft.lootMode);
     const removePrompt = {
       defaults: "Restore the original defaults for new harvests?",
       Actor: "Remove the harvest template from this actor?",
       Token: "Remove the harvest configuration and progress from this token?"
     }[this.scope];
-    if (action !== "unlock" && !await DialogV2.confirm({
+    if (["reset", "remove"].includes(action) && !await DialogV2.confirm({
       window: { title: label },
       content: nodeText(action === "reset"
         ? "<p>Restore every harvest and clear failed harvests for this token?</p>"
@@ -357,7 +388,13 @@ export class HarvestConfig extends BaseWindow {
       if (this.scope === "Token") {
         await configureNode(this.subject, action);
         if (action === "remove") return await this.close();
-        this.progress = (await readHarvest(this.subject)).state;
+        const current = await readHarvest(this.subject);
+        this.progress = current.state;
+        if (["unlockFreeLoot", "restoreRolls"].includes(action)) {
+          this.draft.mode = current.rules.mode;
+          this.settingsChanged = false;
+        }
+        if (this.token) this.data = await request("view", this.token);
       } else {
         await removeHarvest(this.subject);
         if (this.subject) return await this.close();
@@ -409,6 +446,10 @@ class HarvestWindow extends HarvestConfig {
       configure: function () { return this.changeSection("settings"); },
       chooseSection: function (_event, target) { return this.changeSection(target.dataset.section); },
       unlockHarvest: function () { return this.unlock(); },
+      unlockHarvestFreeLoot: function () { return this.unlock("unlockFreeLoot"); },
+      restoreHarvestRolls: function () { return this.unlock("restoreRolls"); },
+      failAttempt: function () { return this.unlock("failAttempt"); },
+      undoFailure: function () { return this.unlock("undoFailure"); },
       leave: function () { return this.close(); }
     }
   };
@@ -453,7 +494,7 @@ class HarvestWindow extends HarvestConfig {
     });
     const outcome = this.result?.outcome;
     const resultLabel = {
-      failure: "Harvest Failed", success: "Success", critical: "Critical Success", mishap: "Something Happens"
+      failure: "Harvest Failed", success: "Success", critical: "Critical Success", mishap: "Unexpected Result"
     }[outcome];
     const resultIcon = {
       failure: "fa-xmark", success: "fa-check", critical: "fa-star", mishap: "fa-triangle-exclamation"
@@ -467,11 +508,11 @@ class HarvestWindow extends HarvestConfig {
       ready: failed ? "Harvest Failed" : checked ? `${check} Check` : "Ready to Collect"
     };
     const help = {
-      locked: "Seems like you weren't lucky this time.",
-      depleted: "There is nothing left...",
-      blocked: "Harvest is available only at 0 hit points or fewer.",
-      ready: failed ? "Seems like you weren't lucky this time."
-        : checked ? "A success will automatically add rewards to your character." : "Rewards will automatically be added to your character."
+      locked: game.user.isGM ? "The attempt failed. You as a GM can unlock this for another try." : "The attempt failed.",
+      depleted: "There's nothing left to collect.",
+      blocked: "You can harvest this once it reaches 0 hit points.",
+      ready: failed ? "The attempt failed. You can try again."
+        : checked ? "Pass the check to collect the rewards." : "Collect the rewards without rolling."
     };
     let statusTitle = titles[data.status];
     let statusHelp = nodeText(help[data.status], lootMode);
@@ -484,8 +525,8 @@ class HarvestWindow extends HarvestConfig {
       ready: failed ? "fa-xmark" : checked ? "fa-dice-d20" : "fa-hand" }[data.status];
     if (this.pending || data.busy) {
       statusTitle = this.pending ? this.phase === "rolling" ? "Waiting for Your Roll" : "Resolving" : "In Progress";
-      statusHelp = this.pending ? this.phase === "rolling" ? "Complete the check in the roll dialog." : "Applying the harvest result…"
-        : "Another character is harvesting this node.";
+      statusHelp = this.pending ? this.phase === "rolling" ? "Make your roll in the check dialog." : "Finishing your harvest…"
+        : "Someone else is harvesting this.";
       statusIcon = "fa-spinner fa-spin";
     }
     if (this.pending || data.busy) statusHelp = nodeText(statusHelp, lootMode);
@@ -508,12 +549,16 @@ class HarvestWindow extends HarvestConfig {
       showDC: checked && data.status === "ready" && !this.pending && !data.busy,
       dcTone: !game.settings.get(ID, "disableDCColors") && !missingTool ? dcTone(harvesterActor, data) : "",
       canUnlock: game.user.isGM && data.status === "locked",
+      canManageAttempts: game.user.isGM && data.status === "ready",
+      canUndoFailure: game.user.isGM && data.status === "ready" && data.failures > 0,
+      managingAttempts: this.managing || this.pending || data.busy,
+      canRestoreRolls: game.user.isGM && data.freeLootUnlocked && !this.settingsChanged,
       managing: this.managing,
       showFailures: data.failures > 0,
       remaining: data.remaining ?? "Unlimited",
       requirementId: `${this.id}-tool-requirement`,
       missingTool: missingTool ? `${actor.name} needs ${check} in their inventory to make this check.` : null,
-      pending: this.pending, disabled: this.pending || data.busy || data.status !== "ready" || !actor || missingTool,
+      pending: this.pending, disabled: this.pending || this.managing || data.busy || data.status !== "ready" || !actor || missingTool,
       button: this.pending ? this.phase === "rolling" ? "Waiting for roll…" : "Resolving…" : data.busy ? "In progress" : data.status === "locked" ? "Failed"
         : data.status === "blocked" ? "Not defeated" : data.status === "depleted" ? "Nothing left" : missingTool ? "Tool required" : data.mode === "free" ? "Collect" : `${failed ? "Retry" : "Roll"} ${check}`,
       result: this.result, resultLabel: nodeText(resultLabel ?? "", lootMode), resultIcon
@@ -547,6 +592,7 @@ class HarvestWindow extends HarvestConfig {
   async onSaved() {
     if (!isHarvest(this.token)) return this.close();
     this.draft = null;
+    this.settingsChanged = false;
     this.section = "harvest";
     await this.refresh();
   }
@@ -569,13 +615,16 @@ class HarvestWindow extends HarvestConfig {
     }
   }
 
-  async unlock() {
-    if (!game.user.isGM || this.managing) return;
+  async unlock(action = "unlock") {
+    if (!game.user.isGM || this.managing || this.pending || this.saving) return;
     this.refreshRevision = (this.refreshRevision ?? 0) + 1;
     this.managing = true;
     try {
       await this.render();
-      this.data = await request("unlock", this.token);
+      if (action === "unlockFreeLoot" && !await confirmFreeLoot()) return;
+      this.data = await request(action, this.token);
+      this.draft = null;
+      this.settingsChanged = false;
       this.result = null;
     } catch (error) {
       report(error);

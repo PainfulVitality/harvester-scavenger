@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { defaultRules, ID } from "../scripts/rules.mjs";
-import { postRewardCard, expandRewardCard } from "../scripts/rewards.mjs";
+import { postRewardCard, expandRewardCard, publicDescription, rewardSnapshot } from "../scripts/rewards.mjs";
 import { initializeNameplates } from "../scripts/nameplates.mjs";
 import { setHarvestAppearance } from "../scripts/appearance.mjs";
 import { initializeAuthority } from "../scripts/authority.mjs";
 
 function chatHarness() {
+  globalThis.foundry = { utils: { deepClone: structuredClone, cleanHTML: value => value } };
+  globalThis.document = { createElement: () => ({ innerHTML: "", content: { querySelectorAll: () => [] } }) };
   const messages = [];
   globalThis.CONFIG = { ChatMessage: { documentClass: { create: async data => {
     messages.push(data); return { id: "chat-card" };
@@ -38,6 +40,22 @@ test("chat sharing creates a native persistent item card attributed to the reque
   assert.deepEqual(messages[1].speaker, { alias: "Unassigned Player" });
 });
 
+test("shared native chat cards remove secret HTML even when the system's enrichment leaves it intact", async () => {
+  const { item, messages } = chatHarness();
+  item.system.getCardData = async () => ({ description: '<p>Public</p><div class="secret">Hidden</div>', concealed: false,
+    item: { name: "Herb", properties: new Set(["mgc"]) } });
+  globalThis.document.createElement = () => {
+    const template = { innerHTML: "", content: { querySelectorAll: selector => {
+      assert.equal(selector, ".secret:not(.revealed)");
+      return [{ remove() { template.innerHTML = "<p>Public</p>"; } }];
+    } } };
+    return template;
+  };
+  await postRewardCard(item, { id: "player", name: "Player" });
+  assert.equal(messages[0].system.description, "<p>Public</p>");
+  assert.deepEqual(messages[0].system.item.properties, new Set(["mgc"]));
+});
+
 test("shared card descriptions expand on render, while concealed and unrelated cards stay untouched", () => {
   let expanded = 0;
   const html = { querySelectorAll(selector) {
@@ -53,6 +71,26 @@ test("shared card descriptions expand on render, while concealed and unrelated c
   assert.equal(expanded, 2);
 });
 
+test("public descriptions and item snapshots use Foundry's sanitizer and remove secret blocks on every HTML tag", () => {
+  const inputs = [];
+  globalThis.foundry = { utils: { deepClone: structuredClone, cleanHTML: html => { inputs.push(html); return "<div>sanitized</div>"; } } };
+  globalThis.document = { createElement: () => {
+    const template = { innerHTML: "", content: { querySelectorAll(selector) {
+      assert.equal(selector, ".secret:not(.revealed)");
+      return [{ remove() { template.innerHTML = "<p>public</p>"; } }];
+    } } };
+    return template;
+  } };
+  const html = '<div class="&#x73;ecret">Hidden</div><img src=x onerror="unsafe()">';
+  assert.equal(publicDescription(html), "<p>public</p>");
+  const data = { name: "Herb", system: { description: { value: html } }, ownership: { default: 3 } };
+  const snapshot = rewardSnapshot({ toObject: () => data });
+  assert.equal(snapshot.system.description.value, "<p>public</p>");
+  assert.equal(snapshot.ownership, undefined);
+  assert.equal(data.system.description.value, html);
+  assert.deepEqual(inputs, [html, html]);
+});
+
 test("authority allows revealed items and table items, and rejects concealed or spoofed references", async () => {
   const { item, messages } = chatHarness();
   const rules = { ...defaultRules(), distance: 0, revealItems: true, revealTables: true,
@@ -61,15 +99,15 @@ test("authority allows revealed items and table items, and rejects concealed or 
   const token = { uuid: "Scene.scene.Token.node", documentName: "Token", name: "Node",
     parent: { id: "scene", tokens: [] }, texture: { src: "node.png" },
     getFlag: (_id, key) => ({ recipe: "recipe", enabled: true })[key] };
+  token.parent.tokens.push(token);
   const results = [{ id: "result", name: item.name, range: [1, 1], documentUuid: item.uuid }];
   results.get = id => results.find(result => result.id === id);
   const table = { documentName: "RollTable", name: "Rewards", results };
   globalThis.fromUuid = async uuid => ({ [token.uuid]: token, [item.uuid]: item, "RollTable.rewards": table })[uuid] ?? null;
   globalThis.document = { createElement: () => ({ innerHTML: "", content: { querySelectorAll: () => [] } }) };
-  globalThis.foundry = { utils: { deepClone: structuredClone } };
-  const pack = { getDocument: async () => ({ getFlag: () => rules }), getIndex: async () => [] };
-  globalThis.game = { user: { isGM: true }, users: { activeGM: { isSelf: true }, get: () => player },
-    packs: { get: () => pack }, settings: { get: () => true } };
+  globalThis.foundry = { utils: { cleanHTML: value => value, deepClone: structuredClone } };
+  globalThis.game = { user: { isGM: true }, users: { activeGM: { isSelf: true }, get: () => player }, actors: [], scenes: [token.parent],
+    settings: { get: (_id, key) => key === "harvestData" ? { version: 1, recipes: { recipe: rules }, states: {} } : key === "defaultRecipe" ? "" : true } };
   let handler;
   globalThis.socketlib = { registerModule: () => ({ register(name, callback) {
     if (name === "request") handler = callback;

@@ -49,19 +49,24 @@ async function harness(overrides = {}) {
   const record = { id: "state", getFlag: () => state, update: async change => {
     writes.push("state"); Object.assign(state, change.flags[ID].state); return record;
   } };
-  const recipe = { getFlag: () => rules };
   const records = new Map([[node.uuid,record]]);
-  const pack = { getDocument: async () => recipe, getIndex: async () => [...records].map(([name,record]) => ({ _id: record.id, name })),
-    getDocuments: async ({ _id }) => [...records.values()].filter(record=>record.id===_id), set() {} };
+  const recipes = { recipe: rules };
   const docs = new Map([[node.uuid, node], [hero.uuid, hero], [actor.uuid, actor], [reward.uuid, reward]]);
   const chat = new Map();
   const users = [gm, player, other]; users.get = id => users.find(user => user.id === id); users.activeGM = gm;
-  globalThis.game = { user: gm, users, packs: { get: () => pack }, settings: { get: (_id, key) => ({
+  globalThis.game = { user: gm, users, settings: { get: (_id, key) => key === "harvestData" ? { version: 1, recipes,
+    states: Object.fromEntries([...records].map(([uuid, record]) => [uuid, record.getFlag(ID, "state")])) } : ({
     defaultRecipe: "", interactionDistance: 2, doubleCritical: false, automaticFailure: true
-  })[key] }, messages: chat, actors: [actor], scenes: [scene], modules: new Map() };
+  })[key], set: async (_id, key, data) => {
+    assert.equal(key, "harvestData");
+    for (const [uuid, state] of Object.entries(data.states)) {
+      await records.get(uuid).update({ flags: { [ID]: { state } } });
+    }
+    return data;
+  } }, messages: chat, actors: [actor], scenes: [scene], modules: new Map() };
   globalThis.fromUuid = async uuid => docs.get(uuid) ?? null;
   globalThis.document = { createElement: () => ({ innerHTML: "", content: { querySelectorAll: () => [] } }) };
-  globalThis.foundry = { utils: { deepClone: structuredClone, isEmpty: object => Object.keys(object).length === 0,
+  globalThis.foundry = { utils: { cleanHTML: value => value, deepClone: structuredClone, isEmpty: object => Object.keys(object).length === 0,
     diffObject: (a,b) => JSON.stringify(a) === JSON.stringify(b) ? {} : b, randomID: () => `nonce${++iteration}` },
     applications: { handlebars: { renderTemplate: async (_path, data) => { assert.ok(data.message); return "<article>Receipt</article>"; } } },
     audio: { AudioHelper: { play: () => Promise.resolve() } } };
@@ -84,7 +89,7 @@ async function harness(overrides = {}) {
     chat.set("roll", message); return message;
   };
   return { rules, state, writes, messages, errors, notices, actor, node, hero, reward, record, docs, player, other, gm, call, begin, finish, roll,
-    timers, authority, handlers, records, expire: () => { now += 300001; timers.forEach(callback => callback()); } };
+    timers, authority, handlers, records, recipes, expire: () => { now += 300001; timers.forEach(callback => callback()); } };
 }
 
 test("concurrent begins and duplicate finishes deliver exactly once, after recording progress", async () => {
@@ -126,7 +131,7 @@ for (const mutation of ["move", "hide", "ownership", "revive", "recipe", "tool"]
     if (mutation === "hide") h.hero.hidden = true;
     if (mutation === "ownership") h.actor.testUserPermission = () => false;
     if (mutation === "revive") h.node.actor.system.attributes.hp.value = 1;
-    if (mutation === "recipe") h.node.getFlag = (_id, key) => key === "recipe" ? "changedRecipe" : true;
+    if (mutation === "recipe") { h.recipes.changedRecipe = h.rules; h.node.getFlag = (_id, key) => key === "recipe" ? "changedRecipe" : true; }
     if (mutation === "tool") h.actor.items.length = 0;
     assert.equal((await h.finish(lease)).ok, false);
     assert.equal(h.writes.length, 0);
@@ -270,6 +275,34 @@ test("players cannot invoke the GM-to-client macro callback or forge refresh not
   assert.equal(h.writes.length,0);assert.equal(h.errors.length,0);
 });
 
+test("storage and remote configuration reject player callers before reading or writing harvest data", async () => {
+  const h = await harness();
+  const context = { socketdata: { userId: h.player.id } };
+  await assert.rejects(h.handlers.get("storage").call(context, "read", h.node.uuid, []), /Only a GM/);
+  await assert.rejects(h.handlers.get("storage").call(context, "remove", h.node.uuid, []), /Only a GM/);
+  await assert.rejects(h.handlers.get("configureNode").call(context, h.node.uuid, "reset"), /Only a GM/);
+  assert.equal(h.writes.length, 0);
+});
+
+test("remote GM resets invalidate outstanding harvest leases", async () => {
+  const h = await harness();
+  const lease = await h.begin();
+  await h.handlers.get("configureNode").call({ socketdata: { userId: h.gm.id } }, h.node.uuid, "reset");
+  assert.equal((await h.finish(lease)).ok, false);
+  assert.equal(h.actor.items.length, 0);
+});
+
+test("secondary GM configuration routes to the active GM", async () => {
+  const h = await harness();
+  const calls = [];
+  socketlib.registerModule = () => ({ register() {}, executeAsUser: async (...args) => { calls.push(args); } });
+  h.authority.initializeAuthority(() => {});
+  game.users.activeGM = { id: "primaryGM", isSelf: false };
+  await h.authority.configureNode(h.node, "reset");
+  assert.deepEqual(calls, [["configureNode", "primaryGM", h.node.uuid, "reset", undefined, undefined]]);
+  assert.equal(h.writes.length, 0);
+});
+
 test("blind native checks hide totals and whisper receipts only to GMs", async () => {
   const h=await harness({mode:'skill'});const lease=await h.begin();const message=h.roll(lease);message.blind=true;
   const result=await h.finish(lease);assert.equal(result.ok,true);assert.equal(result.value.total,null);
@@ -283,4 +316,74 @@ test("an explicit GM reset repairs invalid progress without granting rewards", a
   await h.authority.configureNode(h.node,'reset');
   assert.deepEqual(h.state,defaultState());assert.equal(h.actor.items.length,0);
   assert.equal((await h.begin()).ok,true);
+});
+
+test("inventory overflow fails preflight without consuming a harvest attempt", async () => {
+  const h = await harness();
+  const data = h.reward.toObject();
+  data._id = "full";
+  data.system.quantity = Number.MAX_SAFE_INTEGER;
+  h.actor.items.push({ id: "full", uuid: "Actor.hero.Item.full", system: data.system, toObject: () => structuredClone(data) });
+  const result = await h.finish(await h.begin());
+  assert.equal(result.ok, false);
+  assert.match(result.message, /numeric range/);
+  assert.equal(h.state.harvests, 0);
+  assert.equal(h.writes.length, 0);
+});
+
+for (const mutation of ["expire", "ownership", "hide", "revive", "gm"]) {
+  test(`slow reward resolution rechecks ${mutation} before consuming progress`, async () => {
+    const h = await harness(mutation === "revive" ? { defeatedOnly: true } : {});
+    const lease = await h.begin();
+    const resolve = fromUuid;
+    globalThis.fromUuid = async uuid => {
+      if (uuid === h.reward.uuid) {
+        if (mutation === "expire") h.expire();
+        if (mutation === "ownership") h.actor.testUserPermission = () => false;
+        if (mutation === "hide") h.node.hidden = true;
+        if (mutation === "revive") h.node.actor.system.attributes.hp.value = 10;
+        if (mutation === "gm") game.users.activeGM = null;
+      }
+      return resolve(uuid);
+    };
+    const result = await h.finish(lease);
+    assert.equal(result.ok, false);
+    assert.equal(h.state.harvests, 0);
+    assert.equal(h.actor.items.length, 0);
+    assert.equal(h.writes.length, 0);
+  });
+}
+
+test("receipt failures preserve the more serious delivery warning and block duplicate retries", async () => {
+  const h = await harness();
+  h.actor.createEmbeddedDocuments = async () => { throw new Error("Delivery failed"); };
+  CONFIG.ChatMessage.documentClass.create = async () => { throw new Error("Receipt failed"); };
+  const lease = await h.begin();
+  const result = await h.finish(lease);
+  assert.equal(result.ok, true);
+  assert.match(result.value.warning, /review reward delivery/);
+  assert.match(result.value.warning, /chat receipt/);
+  assert.equal(h.state.harvests, 1);
+  assert.equal((await h.finish(lease)).ok, false);
+});
+
+test("inactive GMs cannot invoke privileged storage or configuration callbacks", async () => {
+  const h = await harness();
+  h.gm.active = false;
+  const context = { socketdata: { userId: h.gm.id } };
+  await assert.rejects(h.handlers.get("storage").call(context, "read", h.node.uuid, []), /Only a GM/);
+  await assert.rejects(h.handlers.get("configureNode").call(context, h.node.uuid, "reset"), /Only a GM/);
+  assert.equal(h.writes.length, 0);
+});
+
+test("an unconfirmed progress acknowledgement requests review without sending inventory writes", async () => {
+  const h = await harness();
+  const save = game.settings.set;
+  game.settings.set = async (...args) => { await save(...args); throw new Error("Acknowledgement lost"); };
+  const result = await h.finish(await h.begin());
+  assert.equal(result.ok, false);
+  assert.match(result.message, /review this attempt before retrying/);
+  assert.equal(h.state.harvests, 1);
+  assert.equal(h.actor.items.length, 0);
+  assert.deepEqual(h.writes, ["state"]);
 });

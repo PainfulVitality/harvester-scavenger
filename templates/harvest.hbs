@@ -55,9 +55,33 @@
           {{/if}}
         </div>
         {{#if canUnlock}}
-        <button type="button" data-action="unlockHarvest" {{disabled managing}}>
-          <i class="fa-solid fa-lock-open" inert></i> {{harvestText "Unlock Harvest" lootMode}}
-        </button>
+        <div class="harvest-gm-actions">
+          <button type="button" data-action="unlockHarvest" {{disabled managing}}>
+            <i class="fa-solid fa-lock-open" inert></i> GM • {{harvestText "Unlock Harvest" lootMode}}
+          </button>
+          <button type="button" data-action="unlockHarvestFreeLoot" {{disabled managing}}>
+            <i class="fa-solid fa-box-open" inert></i> GM • Unlock and Free Loot
+          </button>
+        </div>
+        {{/if}}
+        {{#if canManageAttempts}}
+        <div class="harvest-gm-actions">
+          <button type="button" data-action="failAttempt" {{disabled managingAttempts}}>
+            <i class="fa-solid fa-xmark" inert></i> GM • Fail an Attempt
+          </button>
+          {{#if canUndoFailure}}
+          <button type="button" data-action="undoFailure" {{disabled managingAttempts}}>
+            <i class="fa-solid fa-rotate-left" inert></i> GM • Undo Failure
+          </button>
+          {{/if}}
+        </div>
+        {{/if}}
+        {{#if canRestoreRolls}}
+        <div class="harvest-gm-actions">
+          <button type="button" data-action="restoreHarvestRolls" {{disabled managing}}>
+            <i class="fa-solid fa-dice-d20" inert></i> GM • Require Rolls Again
+          </button>
+        </div>
         {{/if}}
       </div>
     </section>

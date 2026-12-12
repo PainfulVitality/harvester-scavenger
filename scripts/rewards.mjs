@@ -8,6 +8,14 @@ export async function lookup(uuid, type) {
   return document?.documentName === type ? document : null;
 }
 
+/** Use Foundry's HTML policy, then remove unrevealed blocks regardless of tag or encoding. */
+export function publicDescription(html) {
+  const template = document.createElement("template");
+  template.innerHTML = foundry.utils.cleanHTML(html);
+  template.content.querySelectorAll(".secret:not(.revealed)").forEach(secret => secret.remove());
+  return template.innerHTML;
+}
+
 export async function referenceRows(entries, type) {
   return Promise.all(entries.map(async entry => {
     const document = await lookup(entry.uuid, type);
@@ -117,12 +125,7 @@ export function rewardSnapshot(item) {
   const snapshot = foundry.utils.deepClone(item.toObject());
   for (const key of ["ownership", "folder", "sort", "_stats"]) delete snapshot[key];
   const clean = value => {
-    if (typeof value === "string" && value.includes("<") && value.includes("secret")) {
-      const template = document.createElement("template");
-      template.innerHTML = value;
-      template.content.querySelectorAll(".secret:not(.revealed)").forEach(secret => secret.remove());
-      return template.innerHTML;
-    }
+    if (typeof value === "string" && value.includes("<")) return publicDescription(value);
     if (Array.isArray(value)) return value.map(clean);
     if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, clean(entry)]));
     return value;
@@ -161,10 +164,13 @@ export async function postReceipt(token, name, actor, actorToken, outcome, items
 /** Post the system's persistent item-card snapshot without using an item or its activities. */
 export async function postRewardCard(item, user) {
   const system = await item.system.getCardData({ secrets: false });
+  // D&D's enrichment policy recognizes its own secret-section markup. Apply
+  // the same public HTML boundary used by previews to every shared card too.
+  const publicSystem = { ...system, description: publicDescription(system.description ?? "") };
   return CONFIG.ChatMessage.documentClass.create({
     author: user.id,
     speaker: { alias: user.character?.name ?? user.name, ...(user.character ? { actor: user.character.id } : {}) },
-    type: "item", title: item.name, system,
+    type: "item", title: item.name, system: publicSystem,
     flags: { core: { canPopout: true }, [ID]: { sharedReward: true } }
   });
 }

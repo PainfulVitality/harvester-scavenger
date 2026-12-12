@@ -13,15 +13,18 @@ function harness({ gm = false, hp = 10, gated = true, enabled = true } = {}) {
   const user = { isGM: gm };
   const node = { document: token, isVisible: true, layer: { active: true } };
   const module = {};
+  const settings = new Map();
   const context = vm.createContext({
-    ID: "harvester-scavenger", DEFAULT_RECIPE: "defaultRecipe", isHarvest, isDefeated, canInteractHarvest, requiresDefeat, usesLootWording,
-    nodeText: text => text, game: { system: { id: "dnd5e" }, user, modules: { get: () => module } },
+    ID: "harvester-scavenger", DEFAULT_RECIPE: "defaultRecipe", STORAGE: "harvestData", isHarvest, isDefeated, canInteractHarvest, requiresDefeat, usesLootWording,
+    nodeText: text => text, game: { system: { id: "dnd5e" }, user, settings: { register: (_id, key, value) => settings.set(key, value), registerMenu() {} }, modules: { get: () => module } },
     CONFIG: { Canvas: { rulerClass: { canMeasure: false } } },
     canvas: { regions: {}, controls: { ruler: { active: false } } },
     Hooks: { once: (name,callback) => callbacks.set(name,callback), on: (name,callback) => callbacks.set(name,callback) },
     libWrapper: { register: (_id,path,callback) => wrappers.set(path.split('.').at(-1),callback) },
     document: { createElement() { const button = { setAttribute() {}, addEventListener(name,fn) { button[name] = fn; } }; created.push(button); return button; } },
     openHarvest: doc => calls.push(["harvest",doc]), openConfig: doc => calls.push(["config",doc]),
+    Handlebars: { registerHelper() {} }, HarvestConfig: class {}, captureCurrencyArtwork() {},
+    refreshSettings: () => calls.push(["settings"]),
     initializeAppearance() {}, initializeNameplates() {}, initializeAuthority() {}, registerPresentationSettings() {},
     setHarvestAppearance() {}, refreshHarvest() {}, refreshInteractions() {}, closeHarvest() {}, expandRewardCard() {}, cleanDeletedHarvest() {}
   });
@@ -29,7 +32,7 @@ function harness({ gm = false, hp = 10, gated = true, enabled = true } = {}) {
   callbacks.get("setup")();
   const wrapped = (...args) => { calls.push(["native",...args]); return "native-sheet"; };
   const event = { type: "dblclick", altKey: false, stopPropagation: () => calls.push(["stopped"]) };
-  return { callbacks, wrappers, calls, created, token, node, user, wrapped, event, context };
+  return { callbacks, wrappers, calls, created, token, node, user, wrapped, event, context, settings };
 }
 
 for (const gm of [false,true]) for (const hp of [10,1]) {
@@ -110,4 +113,20 @@ test("effect, actor flag and synthetic-token changes refresh open interaction wi
   h.callbacks.get('updateToken')({uuid:'Token.hero',parent:{id:'scene'}},{delta:{effects:[]}});
   for(const name of ['updateWorldTime','updateCombat','updateCombatant'])h.callbacks.get(name)();
   assert.equal(refreshed,11);
+});
+
+test("internal harvest storage stays out of the visible settings UI", () => {
+  const h = harness();
+  h.callbacks.get("init")();
+  const storage = h.settings.get("harvestData");
+  assert.equal(storage.config, false);
+  assert.equal(storage.scope, "world");
+});
+
+test("progress writes avoid global settings redraws while presentation settings still refresh", () => {
+  const h = harness();
+  h.callbacks.get("updateSetting")({ key: "harvester-scavenger.harvestData" });
+  assert.deepEqual(h.calls, []);
+  h.callbacks.get("updateSetting")({ key: "harvester-scavenger.disableDCColors" });
+  assert.deepEqual(h.calls, [["settings"]]);
 });

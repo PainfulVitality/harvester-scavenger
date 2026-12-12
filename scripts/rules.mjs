@@ -1,4 +1,5 @@
 import { validateCurrencyEntries } from "./currency.mjs";
+import { isPlainObject as plainObject } from "./data.mjs";
 export const ID = "harvester-scavenger";
 
 export class RuleValidationError extends Error {}
@@ -7,8 +8,6 @@ function requireRule(condition, message) {
   if (!condition) throw new RuleValidationError(message);
 }
 
-const plainObject = value => value !== null && typeof value === "object"
-  && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 const integer = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
 const reference = value => typeof value === "string" && value.length <= 2048 && /^[\w.-]+$/.test(value);
 
@@ -132,7 +131,14 @@ export function validateState(state) {
     && Number.isSafeInteger(state.harvests + state.failures) && typeof state.locked === "boolean"
     && [undefined, null, "success", "critical", "mishap", "failure"].includes(state.lastOutcome),
   "The saved harvest progress is invalid. Ask the GM to review or reset it.");
-  return { harvests: state.harvests, failures: state.failures, locked: state.locked, lastOutcome: state.lastOutcome ?? null };
+  const result = { harvests: state.harvests, failures: state.failures, locked: state.locked, lastOutcome: state.lastOutcome ?? null };
+  if (state.freeLoot !== undefined) {
+    requireRule(plainObject(state.freeLoot) && typeof state.freeLoot.recipe === "string"
+      && /^[\w-]{1,128}$/.test(state.freeLoot.recipe) && ["skill", "ability", "tool"].includes(state.freeLoot.mode),
+    "The saved free loot setting is invalid. Ask the GM to review or reset it.");
+    result.freeLoot = { recipe: state.freeLoot.recipe, mode: state.freeLoot.mode };
+  }
+  return result;
 }
 
 export function defaultState() {

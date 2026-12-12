@@ -326,6 +326,8 @@ body.theme-dark :is(.harvest-window, .harvest-receipt):not(.theme-light) {
   border-top: var(--harvest-divider);
 }
 .harvest-window .harvest-footer button { flex: 1 0 auto; width: auto; gap: 5px; }
+.harvest-window .harvest-gm-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.harvest-window .harvest-footer .harvest-gm-actions { flex: 1 0 100%; }
 .harvest-window .harvest-result {
   --harvest-tone: light-dark(#31623d, #88c998);
   display: flex;
@@ -464,8 +466,8 @@ body.theme-dark :is(.harvest-window, .harvest-receipt):not(.theme-light) {
   font-variant-numeric: lining-nums tabular-nums;
   color: light-dark(#79633d, #e0cfa0);
 }
-.harvest-player .harvest-check > button { margin-top: 10px; width: auto; padding: 5px 12px; }
-.harvest-player .harvest-check > button { --harvest-border: 1px solid var(--harvest-gold); }
+.harvest-player .harvest-check > .harvest-gm-actions { margin-top: 10px; }
+.harvest-player .harvest-gm-actions > button { width: auto; padding: 5px 12px; --harvest-border: 1px solid var(--harvest-gold); }
 .harvest-player .harvest-progress {
   display: flex;
   align-items: center;

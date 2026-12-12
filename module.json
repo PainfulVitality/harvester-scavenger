@@ -2,11 +2,11 @@
   "id": "harvester-scavenger",
   "title": "Harvester & Scavenger",
   "description": "Harvest and loot tokens with D&D 5e checks, automatic item and currency rewards, roll tables, and optional macros.",
-  "version": "1.15.2",
+  "version": "1.16.0",
   "socket": true,
   "compatibility": {
     "minimum": "14.367",
-    "verified": "14.370",
+    "verified": "14.371",
     "maximum": "14"
   },
   "relationships": {
@@ -16,7 +16,7 @@
         "type": "system",
         "compatibility": {
           "minimum": "6.0.0",
-          "verified": "6.1.0"
+          "verified": "6.1.2"
         }
       }
     ],
@@ -57,5 +57,5 @@
   "bugs": "https://github.com/PainfulVitality/harvester-scavenger/issues",
   "changelog": "https://github.com/PainfulVitality/harvester-scavenger/releases",
   "manifest": "https://github.com/PainfulVitality/harvester-scavenger/releases/latest/download/module.json",
-  "download": "https://github.com/PainfulVitality/harvester-scavenger/releases/download/v1.15.2/harvester-scavenger-1.15.2.zip"
+  "download": "https://github.com/PainfulVitality/harvester-scavenger/releases/download/v1.16.0/harvester-scavenger-1.16.0.zip"
 }

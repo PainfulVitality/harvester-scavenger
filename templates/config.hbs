@@ -31,7 +31,7 @@
       {{/each}}
     </ul>
     {{/if}}
-    {{#if rows.length}}{{#if (eq type "Item")}}<p class="hint harvest-quantity-help">Random range: each whole number from Min to Max is equally likely. Min 0 allows no item.</p>{{/if}}{{/if}}
+    {{#if rows.length}}{{#if (eq type "Item")}}<p class="hint harvest-quantity-help">Random quantities include Min and Max. Each number has the same chance. Set Min to 0 for a chance of no items.</p>{{/if}}{{/if}}
     <div class="harvest-drop" data-drop="{{field}}" data-type="{{type}}"><i class="fa-solid fa-download" inert></i> Drop {{name}} here</div>
   </div>
   {{/each}}
@@ -57,8 +57,8 @@
       </li>
       {{/each}}
     </ul>
-    <p class="hint harvest-quantity-help">Random amounts include both bounds and use the currency’s precision. Zero allows no currency.</p>
-    {{else}}<p class="hint">Add currency using the denominations provided by the system.</p>{{/if}}
+    <p class="hint harvest-quantity-help">Random amounts include Min and Max, using the currency's decimal places. Set Min to 0 for a chance of no currency.</p>
+    {{else}}<p class="hint">Add currency from your game system.</p>{{/if}}
   </section>
   {{/with}}
 {{/inline}}
@@ -79,7 +79,7 @@
   <main class="harvest-content">
     {{#if isRules}}
     {{#if isDefaults}}<p class="hint">{{harvestText "New harvests and actor templates start with these settings." lootMode}}</p>{{/if}}
-    {{#if isTemplate}}<p class="hint">{{harvestText "Drag this actor onto the canvas to place a node with its own remaining harvests and rewards." lootMode}}</p>{{/if}}
+    {{#if isTemplate}}<p class="hint">{{harvestText "Drag this actor onto the scene. Each token gets its own harvests and rewards." lootMode}}</p>{{/if}}
     <label class="harvest-field"><span>Display Name</span><input type="text" data-field="name" value="{{rules.name}}" placeholder="{{namePlaceholder}}" maxlength="120"></label>
     <div class="harvest-editor">
       <h3>Description</h3>
@@ -93,7 +93,7 @@
     <label class="harvest-field"><span>Ability</span><select data-field="ability">{{> options abilities}}</select></label>
     {{/if}}
     {{#if isTool}}
-    <label class="harvest-field"><span>Tool <small>Requires an inventory Tool item with this Base Tool classification. Item names and proficiency alone do not qualify.</small></span><select data-field="tool">{{> options tools}}</select></label>
+    <label class="harvest-field"><span>Tool <small>The character must carry a Tool item with this Base Tool type. A matching name or proficiency isn't enough.</small></span><select data-field="tool">{{> options tools}}</select></label>
     {{/if}}
     {{#if isChecked}}
     <label class="harvest-field"><span>Difficulty Class</span><input type="number" data-field="dc" min="1" max="99" value="{{rules.dc}}" required></label>
@@ -112,7 +112,7 @@
     {{> rewards base}}
     {{#if canEditMacro}}<section class="harvest-list">
       <h3>Reward Macro</h3>
-      <p class="hint">Runs on a successful attempt alongside item, table, and currency rewards. Leave the reward lists empty for a macro-only result.</p>
+      <p class="hint">Runs after a successful attempt, along with any other rewards. Leave the reward lists empty to run just the macro.</p>
       {{#if rules.macro}}
       <ul><li>
         {{#if macro.img}}<img src="{{macro.img}}" alt="">{{/if}}
@@ -137,7 +137,7 @@
     {{/if}}
     <section class="harvest-thresholds">
       <header><h3>Reward Thresholds</h3><button type="button" data-action="addTier"><i class="fa-solid fa-plus" inert></i> Add Threshold</button></header>
-      <p class="hint">A threshold applies when the roll total is greater than its value. Every passed threshold applies; doubling multiplies the combined rewards.</p>
+      <p class="hint">Beat a threshold's number to earn its rewards. All thresholds you beat count. Double Rewards doubles the combined rewards.</p>
       {{#each tiers}}
       <section class="harvest-tier">
         <div class="harvest-tier-heading">
@@ -153,7 +153,7 @@
   </main>
   <footer class="sheet-footer harvest-footer">
     <button type="button" data-action="save"><i class="fa-solid fa-floppy-disk" inert></i> {{labels.save}}</button>
-    {{#if canUnlock}}<button type="button" data-action="unlock"><i class="fa-solid fa-lock-open" inert></i> {{harvestText "Unlock Harvest" lootMode}}</button>{{/if}}
+    {{#if canRestoreRolls}}<div class="harvest-gm-actions"><button type="button" data-action="restoreRolls"><i class="fa-solid fa-dice-d20" inert></i> GM • Require Rolls Again</button></div>{{/if}}
     {{#if canReset}}<button type="button" data-action="reset"><i class="fa-solid fa-rotate-left" inert></i> Reset Progress</button>{{/if}}
     {{#if existing}}<button type="button" data-action="remove"><i class="fa-solid {{#if isDefaults}}fa-rotate-left{{else}}fa-trash{{/if}}" inert></i> {{labels.remove}}</button>{{/if}}
   </footer>

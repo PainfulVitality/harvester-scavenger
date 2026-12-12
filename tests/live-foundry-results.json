@@ -1,0 +1,51 @@
+{
+  "date": "2026-12-12",
+  "module": "harvester-scavenger",
+  "version": "1.16.2",
+  "environment": {
+    "foundry": "14.371",
+    "dnd5e": "6.1.2",
+    "lib-wrapper": "1.13.5.1",
+    "socketlib": "1.1.4",
+    "token-nameplates": "1.3.8",
+    "world": "harvest-qa",
+    "isolation": "Separate temporary data directory; existing campaigns and installed module unchanged",
+    "clients": "Separate authenticated GM and player browser sessions connected to the same running Foundry server"
+  },
+  "live_suites": {
+    "gm": { "passed": 26, "failed": 0 },
+    "player": { "passed": 9, "failed": 0 },
+    "harness": "tests/foundry-integration.mjs"
+  },
+  "automated_checks": {
+    "passed": 264,
+    "failed": 0,
+    "runtime_and_integration_harness_syntax": "passed",
+    "git_diff_whitespace": "passed"
+  },
+  "coverage": [
+    "Physical reward stacking, exact units, source preservation and manually copied D&D compendium potions with custom artwork",
+    "Distinct non-physical features and containers",
+    "Items, currency, random quantities, roll tables, receipts and depletion",
+    "Real native D&D skill, ability and tool checks for both GM and player",
+    "Blind roll privacy and GM-only receipts",
+    "Failure limits, GM unlock/reset, natural 1 and 20, alternate rewards and threshold bonuses",
+    "Duplicate finish requests and simultaneous nodes sharing one recipient",
+    "GM and player reward macros",
+    "Hidden rewards, secret HTML, read-only previews and shared native item cards",
+    "Player permissions and distance enforcement",
+    "Defeated-only gating, world defaults and actor templates",
+    "Real legacy compendium migration, preserved progress and verified pack deletion",
+    "Hidden compact storage without journal or compendium clutter",
+    "Persisted inventory and progress after browser reload and full server restart",
+    "Actual GM and player module applications, character selection, previews and optional Token Nameplates"
+  ],
+  "additional_manual_ui_checks": [
+    "Edited and saved harvest settings through the GM configuration window; player UI reflected the updated name, method and DC",
+    "Rolled from the player harvest UI using the native D&D dialog in Blind to Gamemasters mode; player saw the outcome without a total, GM saw the true roll and private receipt",
+    "Opened a revealed reward from the player UI in the native read-only D&D item sheet; public description and original quantity were intact, secret text was absent"
+  ],
+  "issue_found_and_fixed": "System card enrichment left div.secret content in shared native item cards. Cards now apply the same sanitized public-description boundary as previews; regression covered by automated and live GM/player checks.",
+  "console_review": "No unexpected errors in the final GM/player sessions. Foundry emitted viewport-size warnings when new tabs initially opened at 1280x720.",
+  "scope": "Observed on the versions above. Other Foundry/system versions and third-party module combinations were not exercised."
+}

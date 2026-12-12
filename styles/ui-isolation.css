@@ -1,6 +1,6 @@
 /* Module-owned presentation boundary. Does not change other applications or theme settings.
    Generated from harvest.css; regenerate with python tools/build_ui_isolation.py.
-   Source SHA256: 6a3642594c7d2e38cc9eaddf9af091d4cfdee76fb25cc140711af603a823dc0f
+   Source SHA256: 26333c2ae16c2b097fa63eee8f338666f3030f4964c2085eb25726add96e48d1
    Important layer precedence protects against unlayered theme overrides. Existing explicit
    overrides retain priority, and application positioning remains controlled by Foundry. */
 @layer harvest-owned-ui {
@@ -575,6 +575,14 @@ body.theme-dark :is(.harvest-window, .harvest-receipt):not(.theme-light) {
     width: auto !important;
     gap: 5px !important;
   }
+  .harvest-window .harvest-gm-actions {
+    display: flex !important;
+    flex-wrap: wrap !important;
+    gap: 6px !important;
+  }
+  .harvest-window .harvest-footer .harvest-gm-actions {
+    flex: 1 0 100% !important;
+  }
   .harvest-window .harvest-result {
     --harvest-tone: light-dark(#31623d, #88c998) !important;
     display: flex !important;
@@ -792,12 +800,12 @@ body.theme-dark :is(.harvest-window, .harvest-receipt):not(.theme-light) {
     font-variant-numeric: lining-nums tabular-nums !important;
     color: light-dark(#79633d, #e0cfa0) !important;
   }
-  .harvest-player .harvest-check > button {
+  .harvest-player .harvest-check > .harvest-gm-actions {
     margin-top: 10px !important;
+  }
+  .harvest-player .harvest-gm-actions > button {
     width: auto !important;
     padding: 5px 12px !important;
-  }
-  .harvest-player .harvest-check > button {
     --harvest-border: 1px solid var(--harvest-gold) !important;
   }
   .harvest-player .harvest-progress {

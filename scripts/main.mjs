@@ -1,7 +1,7 @@
 import { registerPresentationSettings } from "./settings.mjs";
 import { expandRewardCard } from "./rewards.mjs";
 import { ID } from "./rules.mjs";
-import { DEFAULT_RECIPE, cleanDeletedHarvest, isHarvest, canInteractHarvest, usesLootWording } from "./store.mjs";
+import { DEFAULT_RECIPE, STORAGE, initializeStorage, cleanDeletedHarvest, isHarvest, canInteractHarvest, usesLootWording } from "./store.mjs";
 import { nodeText } from "./wording.mjs";
 import { initializeNameplates } from "./nameplates.mjs";
 import { initializeAuthority } from "./authority.mjs";
@@ -54,6 +54,7 @@ Hooks.once("init", () => {
     type: HarvestConfig,
     restricted: true
   });
+  game.settings.register(ID, STORAGE, { scope: "world", config: false, type: Object, default: {} });
   game.settings.register(ID, DEFAULT_RECIPE, { scope: "world", config: false, type: String, default: "" });
   game.settings.register(ID, "interactionDistance", {
     name: "Interaction Distance",
@@ -148,7 +149,9 @@ Hooks.once("setup", () => {
     });
   }
   for (const hook of ["updateWorldTime", "updateCombat", "updateCombatant"]) Hooks.on(hook, () => refreshInteractions());
-  Hooks.on("updateSetting", () => refreshSettings());
+  Hooks.on("updateSetting", setting => {
+    if (setting.key !== `${ID}.${STORAGE}`) refreshSettings();
+  });
   Hooks.on("createToken", token => refreshInteractions(token.parent?.id));
   Hooks.on("createActor", () => refreshInteractions());
   Hooks.on("deleteActor", actor => {
@@ -161,4 +164,13 @@ Hooks.once("setup", () => {
     open: token => openHarvest(token?.document ?? token),
     configure: subject => openConfig(subject?.document ?? subject)
   };
+});
+
+Hooks.once("ready", async () => {
+  if (game.system.id !== "dnd5e" || !game.users.activeGM?.isSelf) return;
+  try { await initializeStorage(); }
+  catch (error) {
+    console.error(`${ID} | Could not initialize harvest storage`, error);
+    ui.notifications.error("Harvest storage could not be initialized. Existing data was kept. Check the console for details.");
+  }
 });

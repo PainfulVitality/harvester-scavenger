@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { grantInventory } from "../scripts/inventory.mjs";
+import { grantInventory, prepareInventory, applyInventory } from "../scripts/inventory.mjs";
 import { gridDistance, inRange } from "../scripts/interaction.mjs";
 import { renderRewardPreview } from "../scripts/preview.mjs";
 import { collectRewards, revealedItem, rewardPreview } from "../scripts/rewards.mjs";
@@ -45,6 +45,98 @@ test("native delivery uses reward units, updates matching stacks and preserves s
   assert.equal(data.system.quantity, 40);
 });
 
+test("compendium provenance, sheet selection and artwork differences do not split identical inventory items", async () => {
+  const data = source({ flags: { dnd5e: { sourceId: "Compendium.dnd5e.items.Item.herb" } } });
+  const actor = recipient([source({ _id: "existing", img: "custom-herb.webp", flags: {
+    core: { sourceId: "Compendium.dnd5e.items.Item.herb", sheetClass: "custom.Sheet" }
+  }, _stats: { compendiumSource: "Compendium.dnd5e.items.Item.herb", modifiedTime: 123 },
+    system: { ...data.system, quantity: 3 } })]);
+  await grantInventory([{ item: doc(data), quantity: 4 }], actor);
+  assert.equal(actor.items.length, 1);
+  assert.equal(actor.items[0].system.quantity, 7);
+  assert.equal(actor.creates.length, 0);
+});
+
+test("equipped and attuned items receive additional units without changing their inventory state", async () => {
+  const data = source({ system: { ...source().system, equipped: false, attuned: false, attunement: "required" } });
+  const actor = recipient([source({ _id: "existing", system: { ...data.system, quantity: 2, equipped: true, attuned: true } })]);
+  await grantInventory([{ item: doc(data), quantity: 3 }], actor);
+  assert.equal(actor.items.length, 1);
+  assert.equal(actor.items[0].system.quantity, 5);
+  assert.equal(actor.items[0].system.equipped, true);
+  assert.equal(actor.items[0].system.attuned, true);
+});
+
+test("D&D's generated identifier does not split a copied compendium item", async () => {
+  const data = source({ system: { ...source().system, identifier: "" } });
+  const reward = { ...doc(data), identifier: "herb" };
+  const actor = recipient([source({ _id: "existing", system: { ...data.system, identifier: "herb", quantity: 3 } })]);
+  await grantInventory([{ item: reward, quantity: 2 }], actor);
+  assert.equal(actor.items.length, 1);
+  assert.equal(actor.items[0].system.quantity, 5);
+});
+
+test("permanent effect timestamps do not split stacks; active timers are kept separate", async () => {
+  for (const seconds of [null, 60]) {
+    const data = source({ effects: [{ _id: "effect", name: "Remedy", transfer: true, duration: { seconds }, start: { time: 0 } }] });
+    const existing = structuredClone(data);
+    existing._id = "existing";
+    existing.effects[0].start.time = 100;
+    const actor = recipient([existing]);
+    await grantInventory([{ item: doc(data), quantity: 2 }], actor);
+    assert.equal(actor.items.length, seconds ? 2 : 1);
+  }
+});
+
+test("copied effects and activities match despite regenerated IDs and self-referencing origins", async () => {
+  const data = (id, effectId, activityId) => source({ _id: id,
+    effects: [{ _id: effectId, origin: `Actor.recipient.Item.${id}`, name: "Herbal Remedy", transfer: true,
+      changes: [{ key: "system.bonuses.abilities.save", value: "1", mode: 2 }] }],
+    system: { ...source().system, activities: { [activityId]: { _id: activityId, type: "heal", effects: [{ _id: effectId }],
+      consumption: { targets: [{ target: activityId, type: "activityUses", value: "1" }] } } } } });
+  const reward = data("source", "sourceEffect", "sourceActivity");
+  const inventory = data("existing", "existingEffect", "existingActivity");
+  inventory.effects[0]._stats = { compendiumSource: "Compendium.items.herb.ActiveEffect.sourceEffect" };
+  const actor = recipient([inventory]);
+  await grantInventory([{ item: doc(reward), quantity: 2 }], actor);
+  assert.equal(actor.items.length, 1);
+  assert.equal(actor.items[0].system.quantity, 42);
+  assert.equal(reward.effects[0]._id, "sourceEffect");
+  assert.equal(inventory.effects[0]._id, "existingEffect");
+});
+
+test("changed mechanics, charges, identification and meaningful flags keep distinct stacks", async () => {
+  const data = source({ system: { ...source().system, identified: true, rarity: "common",
+    attunement: "", uses: { spent: 0, max: "3" } }, flags: { custom: { variant: "normal" } } });
+  const variants = [
+    { ...data, system: { ...data.system, rarity: "rare" } },
+    { ...data, system: { ...data.system, attunement: "required" } },
+    { ...data, system: { ...data.system, identified: false } },
+    { ...data, system: { ...data.system, uses: { spent: 1, max: "3" } } },
+    { ...data, flags: { custom: { variant: "enchanted" } } },
+    { ...data, effects: [{ name: "Enchantment", changes: [{ key: "system.bonus", value: "2" }] }] }
+  ];
+  for (const variant of variants) {
+    const actor = recipient([{ ...variant, _id: "existing" }]);
+    await grantInventory([{ item: doc(data), quantity: 2 }], actor);
+    assert.equal(actor.items.length, 2);
+    assert.equal(actor.items[1].system.quantity, 2);
+  }
+});
+
+test("repeated compendium deliveries reuse one stack and reject quantity overflow before writes", async () => {
+  const data = source({ flags: { core: { sourceId: "Compendium.items.herb" } } });
+  const actor = recipient();
+  await grantInventory([{ item: doc(data), quantity: 2 }], actor);
+  await grantInventory([{ item: doc(data), quantity: 3 }], actor);
+  assert.equal(actor.items.length, 1);
+  assert.equal(actor.items[0].system.quantity, 5);
+  const full = recipient([source({ _id: "existing", system: { ...data.system, quantity: Number.MAX_SAFE_INTEGER } })]);
+  await assert.rejects(grantInventory([{ item: doc(data), quantity: 1 }], full), /numeric range/);
+  assert.equal(full.updates.length, 0);
+  assert.equal(full.creates.length, 0);
+});
+
 test("new reward stacks coalesce within a delivery and discard source document placement", async () => {
   const data = source({ folder: "folder", ownership: { player: 3 }, system: { ...source().system, container: "old-bag" } });
   const actor = recipient();
@@ -55,6 +147,96 @@ test("new reward stacks coalesce within a delivery and discard source document p
   assert.equal(created.system.container, null);
   for (const key of ["_id", "folder", "ownership"]) assert.equal(Object.hasOwn(created, key), false);
   assert.equal(data.system.container, "old-bag");
+});
+
+test("ordinary descriptions and flags are not rewritten as embedded document references", async () => {
+  for (const flags of [false, true]) {
+    const data = (id, effectId) => source({ _id: id, effects: [{ _id: effectId, name: "Effect" }],
+      ...(flags ? { flags: { custom: { label: `Actor.recipient.Item.${id}` } } }
+        : { system: { ...source().system, description: { value: effectId } } }) });
+    const actor = recipient([data("existing", "existingEffect")]);
+    await grantInventory([{ item: doc(data("source", "sourceEffect")), quantity: 2 }], actor);
+    assert.equal(actor.items.length, 2);
+  }
+});
+
+test("foreign effect origins remain distinct even when their IDs resemble owned effects", async () => {
+  const data = (id, effectId) => source({ _id: id, effects: [{ _id: effectId, name: "Effect",
+    origin: `Actor.other.Item.foreign.ActiveEffect.${effectId}` }] });
+  const actor = recipient([data("existing", "existingEffect")]);
+  await grantInventory([{ item: doc(data("source", "sourceEffect")), quantity: 2 }], actor);
+  assert.equal(actor.items.length, 2);
+});
+
+test("activity insertion order and regenerated IDs do not split equivalent item mechanics", async () => {
+  const data = (id, reverse) => {
+    const activities = [
+      [`${id}Heal`, { _id: `${id}Heal`, name: "Heal", type: "heal", consumption: { targets: [{ type: "activityUses", target: `${id}Heal`, value: "1" }] } }],
+      [`${id}Save`, { _id: `${id}Save`, name: "Save", type: "save", consumption: { targets: [{ type: "activityUses", target: `${id}Heal`, value: "2" }] } }]
+    ];
+    return source({ _id: id, system: { ...source().system, activities: Object.fromEntries(reverse ? activities.reverse() : activities) } });
+  };
+  const actor = recipient([data("existing", true)]);
+  await grantInventory([{ item: doc(data("source", false)), quantity: 2 }], actor);
+  assert.equal(actor.items.length, 1);
+});
+
+test("delivery plans are read-only, recipient-bound and cannot be replayed", async () => {
+  const actor = recipient();
+  const plan = prepareInventory([{ item: doc(source()), quantity: 2 }], actor);
+  assert.equal(actor.items.length, 0);
+  assert.equal(actor.creates.length, 0);
+  await assert.rejects(applyInventory(plan, recipient(), "wrong-recipient"), /invalid/);
+  await applyInventory(plan, actor, "first");
+  await assert.rejects(applyInventory(plan, actor, "retry"), /already been used/);
+  assert.equal(actor.items.length, 1);
+  assert.equal(actor.items[0].system.quantity, 2);
+});
+
+test("inventory changes after preflight cannot overwrite quantities or introduce duplicate stacks", async () => {
+  const actor = recipient([source({ _id: "existing" })]);
+  const plan = prepareInventory([{ item: doc(source()), quantity: 2 }], actor);
+  actor.items[0].system.quantity = 100;
+  await assert.rejects(applyInventory(plan, actor), /inventory changed/);
+  assert.equal(actor.items[0].system.quantity, 100);
+  assert.equal(actor.updates.length, 0);
+  const empty = recipient();
+  const create = prepareInventory([{ item: doc(source()), quantity: 2 }], empty);
+  empty.items.push(doc(source({ _id: "added" })));
+  await assert.rejects(applyInventory(create, empty), /inventory changed/);
+  assert.equal(empty.creates.length, 0);
+});
+
+test("a failed inventory operation consumes its plan instead of permitting a duplicate retry", async () => {
+  const actor = recipient();
+  const plan = prepareInventory([{ item: doc(source()), quantity: 2 }], actor);
+  actor.createEmbeddedDocuments = async () => { throw new Error("Connection lost"); };
+  await assert.rejects(applyInventory(plan, actor), /Connection lost/);
+  await assert.rejects(applyInventory(plan, actor), /already been used/);
+});
+
+test("items copied through several sources retain matching effect origins without changing their source", async () => {
+  const ancestor = "Item.ancestor";
+  const data = source({ _stats: { duplicateSource: ancestor }, effects: [{ _id: "effect", name: "Effect", origin: ancestor }] });
+  const existing = structuredClone(data); existing._id = "existing";
+  const actor = recipient([existing]);
+  await grantInventory([{ item: doc(data), quantity: 2 }], actor);
+  assert.equal(actor.items.length, 1);
+  const fresh = recipient();
+  await grantInventory([{ item: doc(data), quantity: 2 }], fresh);
+  await grantInventory([{ item: doc(data), quantity: 3 }], fresh);
+  assert.equal(fresh.items.length, 1);
+  assert.equal(fresh.items[0].system.quantity, 5);
+  assert.equal(data.effects[0].origin, ancestor);
+  assert.equal(data._stats.duplicateSource, ancestor);
+});
+
+test("duplicate or malformed hook responses are rejected even when document counts match", async () => {
+  const actor = recipient();
+  const create = actor.createEmbeddedDocuments;
+  actor.createEmbeddedDocuments = async (...args) => { const result = await create.apply(actor, args); return [result[0], result[0]]; };
+  await assert.rejects(grantInventory([{ item: doc(source({ type: "feat", system: {} })), quantity: 2 }], actor), /prevented or changed/);
+  assert.equal(actor.items.length, 2);
 });
 
 test("different mechanics and items inside containers are kept separate", async () => {

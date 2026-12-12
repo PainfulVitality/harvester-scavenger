@@ -1,9 +1,12 @@
+import { prepareInventory, applyInventory, InventoryError } from "./inventory.mjs";
+import { authorityGuard, AuthorityError } from "./runtime.mjs";
+import { stableStringify, isPlainObject } from "./data.mjs";
 import { CurrencyError, collectCurrency, prepareCurrency, grantCurrency } from "./currency.mjs";
 import { matchingTool, checkKey } from "./tools.mjs";
 import { ID, RuleValidationError, validateRules, availability, evaluateHarvest, remainingHarvests } from "./rules.mjs";
-import { isHarvest, isDefeated, usesLootWording, readHarvest, removeHarvest, saveRules, writeState, resetProgress } from "./store.mjs";
+import { getRecipeId, isHarvest, isDefeated, usesLootWording, readHarvest, removeHarvest, saveRules, writeState, resetProgress, initializeStorage, cleanDeletedHarvest, setStorageTransport } from "./store.mjs";
 import { nodeText } from "./wording.mjs";
-import { collectRewards, deliverRewards, lookup, postReceipt, postRewardCard, rewardPreview, revealedItem, rewardSnapshot } from "./rewards.mjs";
+import { collectRewards, lookup, postReceipt, postRewardCard, rewardPreview, revealedItem, rewardSnapshot, publicDescription } from "./rewards.mjs";
 import { canConfigure, distanceWarning, gridDistance, inRange, interactionDistance } from "./interaction.mjs";
 
 const leases = new Map();
@@ -21,7 +24,8 @@ function requireCondition(condition, message) {
 
 async function runExclusive(key, operation) {
   const prior = operations.get(key) ?? Promise.resolve();
-  const current = prior.catch(() => {}).then(operation);
+  const guard = authorityGuard();
+  const current = prior.catch(() => {}).then(() => { guard(); return operation(guard); });
   operations.set(key, current);
   try {
     return await current;
@@ -84,7 +88,8 @@ function summary(rules, state, token) {
     failures: state.failures, remaining: Number.isFinite(remaining) ? remaining : null,
     lastOutcome: state.lastOutcome ?? (state.failures ? "failure" : null),
     distance: interactionDistance(rules) === Infinity ? 0 : interactionDistance(rules),
-    busy: Boolean(leaseFor(token.uuid))
+    busy: Boolean(leaseFor(token.uuid)),
+    freeLootUnlocked: Boolean(rules.mode === "free" && state.freeLoot && state.freeLoot.recipe === getRecipeId(token))
   };
 }
 
@@ -94,13 +99,11 @@ async function view(token, user) {
   requireCondition(canConfigure(token, user) || distance === Infinity || token.parent.tokens.some(candidate =>
     candidate.actor?.testUserPermission(user, "OWNER") && !candidate.hidden && !isHarvest(candidate)
     && candidate.actor.uuid !== token.actor?.uuid && inRange(candidate, token, distance, user)), distanceWarning(distance, rules.lootMode));
-  const description = document.createElement("template");
-  description.innerHTML = rules.description;
-  description.content.querySelectorAll("section.secret:not(.revealed)").forEach(secret => secret.remove());
-  return { ...summary(rules, state, token), description: description.innerHTML, ...await rewardPreview(rules) };
+  return { ...summary(rules, state, token), description: publicDescription(rules.description), ...await rewardPreview(rules) };
 }
 
 async function begin(token, user, { actorUuid }) {
+  const guard = authorityGuard();
   requireCondition(!leaseFor(token.uuid), "Someone is already harvesting this token.");
   const { rules, state, recipe } = await readHarvest(token);
   requireDefeated(rules, token);
@@ -112,6 +115,7 @@ async function begin(token, user, { actorUuid }) {
     ? "This harvest is locked until the GM unlocks it." : "This harvest is depleted.");
   const nonce = foundry.utils.randomID();
   const lease = { nonce, user: user.id, actorUuid, recipe, expires: Date.now() + leaseDuration };
+  guard();
   leases.set(token.uuid, lease);
   setTimeout(() => {
     if (leases.get(token.uuid) !== lease) return;
@@ -160,7 +164,8 @@ function playOutcomeSound(lootMode, success) {
 }
 
 async function finish(token, user, lease, messageId) {
-  const { rules, state, stateRecord, recipe } = await readHarvest(token);
+  const guard = authorityGuard();
+  const { rules, state, recipe } = await readHarvest(token);
   requireDefeated(rules, token);
   requireCondition(recipe === lease.recipe && availability(rules, state) === "ready",
     "The GM changed this harvest. Please try again.");
@@ -196,18 +201,53 @@ async function finish(token, user, lease, messageId) {
     }
   }
 
-  await writeState(token, result.next, stateRecord);
   let items = [];
   let currency = [];
   let effectOccurred = false;
   let warning;
-  try {
-    await runExclusive(`inventory:${harvester.actor.uuid}`, async () => {
-      prepareCurrency(harvester.actor, currencyRewards);
-      items = await deliverRewards(rewards, harvester.actor, lease.nonce);
+  const deliveryFailure = error => {
+    console.error(`${ID} | Harvest recorded but reward delivery failed for ${token.name}`, error);
+    ui.notifications.error(`Harvest recorded for ${token.name}. Review reward delivery before resetting it.`);
+    warning = "Harvest recorded. Ask the GM to review reward delivery.";
+  };
+  await runExclusive(`inventory:${harvester.actor.uuid}`, async () => {
+    guard();
+    requireCondition(user.active && leaseFor(token.uuid) === lease, "This harvest attempt expired. Please try again.");
+    const currentToken = await resolveTarget(token.uuid, user);
+    requireCondition(currentToken === token, "The GM changed this harvest. Please try again.");
+    const latest = await readHarvest(token);
+    requireCondition(latest.recipe === recipe && stableStringify(latest.rules) === stableStringify(rules)
+      && stableStringify(latest.state) === stableStringify(state),
+      "The GM changed this harvest. Please try again.");
+    requireDefeated(latest.rules, token);
+    const current = await resolveHarvester(lease.actorUuid, user, token, interactionDistance(latest.rules));
+    requireCondition(current.actor === harvester.actor && (latest.rules.mode !== "tool" || matchingTool(current.actor, latest.rules.tool)),
+      "The selected character or required tool changed. Please try again.");
+    requireCondition(!macro || macro.canExecute, "The configured macro can no longer run.");
+    const plan = prepareInventory(rewards, harvester.actor);
+    prepareCurrency(harvester.actor, currencyRewards);
+    guard();
+    requireCondition(user.active && leaseFor(token.uuid) === lease, "This harvest attempt expired. Please try again.");
+    // Commit progress only after deterministic validation under the recipient's
+    // queue. Record before external writes so partial delivery cannot be retried.
+    try {
+      await writeState(token, result.next, { expected: state, recipe });
+    } catch (error) {
+      if (error instanceof RuleValidationError) throw error;
+      console.error(`${ID} | Could not confirm harvest progress for ${token.name}`, error);
+      throw new HarvestError("Harvest progress could not be confirmed. Ask the GM to review this attempt before retrying.");
+    }
+    try {
+      guard();
+      items = await applyInventory(plan, harvester.actor, lease.nonce);
+      guard();
       currency = await grantCurrency(harvester.actor, currencyRewards, lease.nonce);
-    });
-    if (macro) {
+      guard();
+    } catch (error) { deliveryFailure(error); }
+  });
+  try {
+    if (!warning && macro) {
+      guard();
       const outcome = { outcome: result.outcome, total: result.total, natural: result.natural };
       if (rules.macroClient === "player" && !user.isSelf) {
         if (roll?.message.blind) {
@@ -221,20 +261,17 @@ async function finish(token, user, lease, messageId) {
       }
       effectOccurred = true;
     }
-  } catch (error) {
-    console.error(`${ID} | Harvest recorded but reward delivery failed for ${token.name}`, error);
-    ui.notifications.error(`Harvest recorded for ${token.name}. Review reward delivery before resetting it.`);
-    warning = "Harvest recorded. Ask the GM to review reward delivery.";
-  }
+  } catch (error) { deliveryFailure(error); }
 
   try {
+    guard();
     await postReceipt(token, rules.name || token.name, harvester.actor, harvester.token, result.outcome, items,
       effectOccurred, user, roll?.message, rules.lootMode, currency);
   } catch (error) {
     console.error(`${ID} | Could not post the harvest receipt`, error);
-    warning = "Harvest recorded. The chat receipt could not be posted.";
+    warning = [warning, "Harvest recorded. The chat receipt could not be posted."].filter(Boolean).join(" ");
   }
-  playOutcomeSound(rules.lootMode, result.success);
+  if (game.users.activeGM?.isSelf) playOutcomeSound(rules.lootMode, result.success);
   return {
     outcome: result.outcome, total: roll?.message.whisper?.length || roll?.message.blind ? null : result.total,
     warning, ...summary(rules, result.next, token)
@@ -266,6 +303,7 @@ async function configuration(action, uuid, data, user) {
         }
       }
     }
+    requireCondition(user.active && canConfigure(subject, user), "You no longer have permission to configure this harvest.");
     if (subject.documentName === "Token") await configureNode(subject, "save", rules, { enabled: Boolean(data.enabled) });
     else await saveRules(subject, rules, { enabled: Boolean(data.enabled) });
     return null;
@@ -282,9 +320,9 @@ async function handle(action, uuid, data, user) {
   let lootMode = false;
   try {
     requireCondition(game.users.activeGM?.isSelf && user?.active, "An active GM is required to harvest.");
-    requireCondition(["configuration", "configuration.save", "appearance", "view", "inspect", "shareReward", "unlock", "begin", "cancel", "finish"].includes(action),
+    requireCondition(["configuration", "configuration.save", "appearance", "view", "inspect", "shareReward", "unlock", "unlockFreeLoot", "restoreRolls", "failAttempt", "undoFailure", "begin", "cancel", "finish"].includes(action),
       "This harvest action is not supported.");
-    requireCondition(data !== null && typeof data === "object" && !Array.isArray(data), "The harvest request is invalid.");
+    requireCondition(isPlainObject(data), "The harvest request is invalid.");
     requireCondition(typeof uuid === "string" && uuid.length <= 2048 && /^[\w.-]+$/.test(uuid), "The harvest reference is invalid.");
     if (action === "configuration" || action === "configuration.save") {
       return { ok: true, value: await configuration(action, uuid, data, user) };
@@ -308,9 +346,9 @@ async function handle(action, uuid, data, user) {
       }
       return { ok: true, value: { uuid: item.uuid, item: rewardSnapshot(item) } };
     }
-    if (action === "unlock") {
-      requireCondition(user.isGM, "Only a GM can unlock a harvest.");
-      await configureNode(token, "unlock");
+    if (["unlock", "unlockFreeLoot", "restoreRolls", "failAttempt", "undoFailure"].includes(action)) {
+      requireCondition(user.isGM, "Only a GM can manage harvest attempts.");
+      await configureNode(token, action);
       return { ok: true, value: await view(token, user) };
     }
     const value = await runExclusive(uuid, async () => {
@@ -334,7 +372,7 @@ async function handle(action, uuid, data, user) {
     });
     return { ok: true, value };
   } catch (error) {
-    const expected = error instanceof HarvestError || error instanceof RuleValidationError || error instanceof CurrencyError;
+    const expected = error instanceof HarvestError || error instanceof RuleValidationError || error instanceof CurrencyError || error instanceof InventoryError || error instanceof AuthorityError;
     if (!expected) console.error(`${ID} | Harvest request failed`, error);
     return { ok: false, message: nodeText(expected ? error.message
       : "The harvest could not be completed. Ask the GM to check the console.", lootMode) };
@@ -343,14 +381,45 @@ async function handle(action, uuid, data, user) {
 
 export function initializeAuthority(onRefresh) {
   socket = globalThis.socketlib.registerModule(ID);
+  socket.register("configureNode", async function (uuid, action, rules, options) {
+    requireCondition(game.users.activeGM?.isSelf && game.users.get(this.socketdata.userId)?.isGM
+      && game.users.get(this.socketdata.userId)?.active,
+      "Only a GM can configure a harvest.");
+    const token = await lookup(uuid, "Token");
+    requireCondition(token && !token.pack, "This harvest is no longer available.");
+    return configureNode(token, action, rules, options);
+  });
+  // Route storage through one GM, including actor templates and world defaults.
+  // This keeps setting writes ordered even with multiple GM clients open.
+  setStorageTransport((action, uuid, args) => socket.executeAsUser("storage", game.users.activeGM.id, action, uuid, args));
+  socket.register("storage", async function (action, uuid, args = []) {
+    requireCondition(game.users.activeGM?.isSelf && game.users.get(this.socketdata.userId)?.isGM
+      && game.users.get(this.socketdata.userId)?.active,
+      "Only a GM can access harvest storage.");
+    const operations = { initialize: initializeStorage, read: readHarvest, save: saveRules,
+      remove: removeHarvest, state: writeState, clean: cleanDeletedHarvest };
+    requireCondition(Object.hasOwn(operations, action) && Array.isArray(args) && args.length <= 2,
+      "This storage action is not supported.");
+    const subject = uuid === null ? null : await fromUuid(uuid);
+    requireCondition(uuid === null || (["Token", "Actor"].includes(subject?.documentName) && !subject.pack),
+      "This harvest is no longer available.");
+    if (action === "initialize") return initializeStorage();
+    requireCondition(action !== "state" || subject?.documentName === "Token", "Harvest progress requires a token.");
+    if (subject?.documentName === "Token" && ["save", "remove"].includes(action)) {
+      return configureNode(subject, action, ...args);
+    }
+    return operations[action](subject, ...args);
+  });
   socket.register("request", function (action, uuid, data) {
     return handle(action, uuid, data, game.users.get(this.socketdata.userId));
   });
   socket.register("refresh", function (uuid, status) {
-    if (game.users.get(this.socketdata.userId)?.isGM) onRefresh(uuid, status);
+    if (game.users.get(this.socketdata.userId)?.isGM && game.users.get(this.socketdata.userId)?.active
+      && game.users.activeGM?.id === this.socketdata.userId) onRefresh(uuid, status);
   });
   socket.register("runMacro", async function (macroUuid, nodeUuid, actorUuid, outcome) {
-    if (!game.users.get(this.socketdata.userId)?.isGM) return false;
+    if (!game.users.get(this.socketdata.userId)?.isGM || !game.users.get(this.socketdata.userId)?.active
+      || game.users.activeGM?.id !== this.socketdata.userId) return false;
     try {
       const node = await resolveTarget(nodeUuid, game.user);
       const harvester = await resolveHarvester(actorUuid, game.user, node);
@@ -366,6 +435,7 @@ export function initializeAuthority(onRefresh) {
 }
 
 async function broadcast(uuid) {
+  const guard = authorityGuard();
   const revision = ++appearanceRevision;
   appearanceUpdates.set(uuid, revision);
   try {
@@ -375,9 +445,10 @@ async function broadcast(uuid) {
       const { rules, state } = await readHarvest(token);
       status = nodeStatus(rules, state, token);
     }
+    guard();
     if (appearanceUpdates.get(uuid) === revision) await socket?.executeForEveryone("refresh", uuid, status);
   } catch (error) {
-    console.error(`${ID} | Could not refresh harvest appearance`, error);
+    if (!(error instanceof AuthorityError)) console.error(`${ID} | Could not refresh harvest appearance`, error);
   } finally {
     if (appearanceUpdates.get(uuid) === revision) appearanceUpdates.delete(uuid);
   }
@@ -402,15 +473,45 @@ export async function request(action, token, data = {}) {
 
 export async function configureNode(token, action, rules, options) {
   requireCondition(game.user.isGM, "Only a GM can configure a harvest.");
-  requireCondition(["save", "remove", "reset", "unlock"].includes(action), "This configuration action is not supported.");
+  requireCondition(["save", "remove", "reset", "unlock", "unlockFreeLoot", "restoreRolls", "failAttempt", "undoFailure"].includes(action), "This configuration action is not supported.");
+  if (game.users.activeGM && !game.users.activeGM.isSelf) {
+    requireCondition(socket, "The harvest service is still starting. Please try again shortly.");
+    return socket.executeAsUser("configureNode", game.users.activeGM.id, token.uuid, action, rules, options);
+  }
   await runExclusive(token.uuid, async () => {
     if (action === "save") await saveRules(token, rules, options);
     else if (action === "remove") await removeHarvest(token);
     else if (action === "reset") await resetProgress(token);
     else {
-      const { state, stateRecord } = await readHarvest(token);
-      const next = { ...state, failures: 0, locked: false, lastOutcome: null };
-      await writeState(token, next, stateRecord);
+      const { rules: currentRules, state, recipe, enabled } = await readHarvest(token);
+      if (action === "failAttempt" || action === "undoFailure") {
+        requireCondition(nodeStatus(currentRules, state, token) === "ready", "This harvest has no available attempts to change.");
+        requireCondition(!leaseFor(token.uuid), "Wait for the current harvest attempt to finish.");
+        if (action === "undoFailure") requireCondition(state.failures > 0, "There are no failed attempts to undo.");
+        const failures = state.failures + (action === "failAttempt" ? 1 : -1);
+        const next = { ...state, failures,
+          locked: Boolean(currentRules.harvestLimit && state.harvests + failures >= currentRules.harvestLimit),
+          lastOutcome: action === "failAttempt" || failures > 0 ? "failure" : state.harvests > 0 ? "success" : null };
+        await writeState(token, next, { expected: state, recipe });
+      } else if (action === "restoreRolls") {
+        requireCondition(currentRules.mode === "free" && state.freeLoot && state.freeLoot.recipe === recipe,
+          "This harvest's settings have changed. Requiring a roll is no longer available here.");
+        await saveRules(token, { ...currentRules, mode: state.freeLoot.mode }, { enabled });
+        const next = { ...state };
+        delete next.freeLoot;
+        await writeState(token, next);
+      } else {
+        if (action === "unlockFreeLoot") {
+          requireCondition(availability(currentRules, state) === "locked", "This harvest is no longer locked.");
+          await saveRules(token, { ...currentRules, mode: "free" }, { enabled });
+        }
+        const next = { ...state, failures: 0, locked: false, lastOutcome: null };
+        delete next.freeLoot;
+        if (action === "unlockFreeLoot") {
+          next.freeLoot = { recipe: getRecipeId(token), mode: currentRules.mode === "free" ? "skill" : currentRules.mode };
+        }
+        await writeState(token, next);
+      }
     }
     leases.delete(token.uuid);
   });
